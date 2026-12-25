@@ -28,13 +28,41 @@ settings:
     displayName: LLM Timeout (seconds)
     description: "Timeout for contacting the LLM server."
     type: NUMBER
+  enableThinking:
+    displayName: Enable Thinking/Reasoning
+    description: "When disabled, sends chat_template_kwargs to turn off internal chain-of-thought reasoning, which can speed up responses on models that support it."
+    type: BOOLEAN
   includeTagDescriptions:
     displayName: Include Tag Descriptions
     description: Include tag descriptions alongside tag names in the LLM prompt to help the model choose more accurate tags.
     type: BOOLEAN
+  includeTagImages:
+    displayName: Include Tag Images
+    description: Send each tag's custom image to help the LLM visually identify tags alongside their names. Only tags with a manually-set image are included; generated default placeholders are skipped.
+    type: BOOLEAN
+  maxTagImages:
+    displayName: Max Tag Images
+    description: "Maximum number of tag images to send to the LLM. 0 or -1 = unlimited. Only applies when Include Tag Images is enabled."
+    type: NUMBER
+  batchAllowCreateNewTags:
+    displayName: Batch Allow Creating New Tags
+    description: In batch mode, create tags that don't match an existing tag or alias. When disabled, batch runs only apply tags that already exist (default off).
+    type: BOOLEAN
+  batchSkipAlreadyTagged:
+    displayName: Batch Skip Already-Tagged Images
+    description: In batch mode, skip images that already have at least one tag. Default is off, which tags every image in scope.
+    type: BOOLEAN
+  autoDeselectNew:
+    displayName: Auto-Deselect New Tags
+    description: Start with suggestions that don't match an existing tag (badged "new") unchecked in the results modal. You can still check them individually or use Select all.
+    type: BOOLEAN
   zzdebugTracing:
     displayName: Debug Tracing
     description: Enable additional debug logs.
+    type: BOOLEAN
+  saveDebugLog:
+    displayName: Save Debug Log
+    description: "Save the sanitized LLM request payload (images stripped) to the results directory for debugging. Each run overwrites the previous log."
     type: BOOLEAN
 exec:
   - python
