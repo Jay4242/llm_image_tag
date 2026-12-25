@@ -4,6 +4,7 @@
   const PLUGIN_IDS = ['llm_image_tag', 'LLMImageTag'];
   const MENU_ITEM_ID = 'llm-image-tag-menu-item';
   const OPERATIONS_TOGGLE_ID = 'operation-menu';
+  const BATCH_MENU_ITEM_ID = 'llm-image-tag-batch-menu-item';
 
   function getImageIdFromURL() {
     try {
@@ -82,6 +83,33 @@
     }
   }
 
+  async function fetchPluginSettingValue(graphqlURL, pluginIds, key) {
+    const query = `
+      query Configuration($ids: [ID!]) {
+        configuration { plugins(include: $ids) }
+      }
+    `;
+    try {
+      const data = await graphqlRequest(graphqlURL, query, { ids: pluginIds });
+      const settingsMap = data?.configuration?.plugins || {};
+      for (const id of pluginIds) {
+        const settings = settingsMap[id];
+        if (settings && typeof settings === 'object' && settings[key] !== undefined) {
+          return settings[key];
+        }
+      }
+    } catch (e) {
+      console.error('[LLMImageTag] Failed to read plugin setting:', key, e);
+    }
+    return undefined;
+  }
+
+  function isTruthySetting(v) {
+    if (typeof v === 'boolean') return v;
+    if (v === undefined || v === null) return false;
+    return ['true', '1', 'yes', 'on'].includes(String(v).trim().toLowerCase());
+  }
+
 
   function sleep(ms) {
     return new Promise((resolve) => setTimeout(resolve, ms));
@@ -139,13 +167,15 @@
     throw new Error('LLM task cancelled.');
   }
 
-  async function pollStreamResults(pluginId, imageId, requestId, isCancelled, onProgress) {
+  async function pollStreamResults(pluginId, imageId, requestId, isCancelled, onProgress, isFinished) {
     const url = getStreamAssetURL(pluginId, imageId, requestId);
     let lastReasoning = '';
     let lastOutput = '';
-    const intervalMs = 10;
+    // The stream file only exists while the task is running; polling much
+    // faster than this mostly produces 404 noise before the first chunk.
+    const intervalMs = 250;
 
-    while (!isCancelled()) {
+    while (!isCancelled() && !(isFinished && isFinished())) {
       try {
         const res = await fetch(url, {
           credentials: 'include',
@@ -356,6 +386,665 @@
     }
   }
 
+  function getRelativePathname() {
+    try {
+      let pathname = window.location.pathname || '/';
+      const basePath = getBaseURL().pathname || '/';
+      const normalizedBase = basePath.endsWith('/') ? basePath.slice(0, -1) : basePath;
+      if (
+        normalizedBase &&
+        (pathname === normalizedBase || pathname.startsWith(normalizedBase + '/'))
+      ) {
+        pathname = pathname.slice(normalizedBase.length) || '/';
+      }
+      if (!pathname.startsWith('/')) pathname = '/' + pathname;
+      pathname = pathname.replace(/\/+$/, '');
+      return pathname || '/';
+    } catch (e) {
+      return window.location.pathname || '';
+    }
+  }
+
+  function isImageListPage() {
+    return getRelativePathname() === '/images';
+  }
+
+  function parseImageIdFromHref(href) {
+    if (!href) return null;
+    try {
+      const url = new URL(href, window.location.href);
+      const match = url.pathname.match(/\/images\/(\d+)(?:\/|$)/);
+      if (match) return parseInt(match[1], 10);
+    } catch (e) {
+      const match = String(href).match(/\/images\/(\d+)(?:[/?#]|$)/);
+      if (match) return parseInt(match[1], 10);
+    }
+    return null;
+  }
+  function parseImageIdFromSrc(src) {
+    if (!src) return null;
+    try {
+      const url = new URL(src, window.location.href);
+      const match = url.pathname.match(/\/image\/(\d+)(?:\/|$)/);
+      if (match) return parseInt(match[1], 10);
+    } catch (e) {
+      const match = String(src).match(/\/image\/(\d+)(?:[/?#]|$)/);
+      if (match) return parseInt(match[1], 10);
+    }
+    return null;
+  }
+
+  function findImageIdInElement(el) {
+    if (!el) return null;
+    if (el.matches && el.matches('a[href]')) {
+      const id = parseImageIdFromHref(el.getAttribute('href'));
+      if (id) return id;
+    }
+    if (el.querySelectorAll) {
+      const anchors = el.querySelectorAll('a[href]');
+      for (const a of anchors) {
+        const id = parseImageIdFromHref(a.getAttribute('href'));
+        if (id) return id;
+      }
+      const imgs = el.querySelectorAll('img[src]');
+      for (const img of imgs) {
+        const id = parseImageIdFromSrc(img.getAttribute('src'));
+        if (id) return id;
+      }
+    }
+    return null;
+  }
+
+  function collectSelectedImageIds() {
+    const ids = [];
+    const seen = new Set();
+    const add = (id) => {
+      if (id && !seen.has(id)) {
+        seen.add(id);
+        ids.push(id);
+      }
+    };
+    const checked = document.querySelectorAll(
+      '.grid-card input.card-check:checked, .wall-item input.wall-item-check:checked, td.select-col input[type="checkbox"]:checked'
+    );
+    checked.forEach((cb) => {
+      const holder = cb.closest('.grid-card, .wall-item, tr') || cb.parentElement;
+      add(findImageIdInElement(holder));
+    });
+    return ids;
+  }
+
+  function collectRenderedImageIds() {
+    const root =
+      document.querySelector('.item-list-container.image-list') ||
+      document.querySelector('.sidebar-pane-content') ||
+      document.body;
+    const ids = [];
+    const seen = new Set();
+    const add = (id) => {
+      if (id && !seen.has(id)) {
+        seen.add(id);
+        ids.push(id);
+      }
+    };
+    if (root) {
+      root.querySelectorAll('a[href]').forEach((a) => {
+        add(parseImageIdFromHref(a.getAttribute('href')));
+      });
+      root.querySelectorAll('img[src]').forEach((img) => {
+        add(parseImageIdFromSrc(img.getAttribute('src')));
+      });
+    }
+    return ids;
+  }
+
+  function collectImageTargetIds() {
+    const selected = collectSelectedImageIds();
+    if (selected.length) return selected;
+    return collectRenderedImageIds();
+  }
+
+  async function startBatchTask(ids, options) {
+    const mutation = `
+      mutation RunPluginTask($plugin_id: ID!, $args_map: Map!, $description: String) {
+        runPluginTask(plugin_id: $plugin_id, args_map: $args_map, description: $description)
+      }
+    `;
+    if (!ids || !ids.length) {
+      throw new Error('No images to tag.');
+    }
+    const requestId = `req_${Date.now()}_${Math.random()
+      .toString(36)
+      .slice(2, 10)}`;
+    const args_map = {
+      mode: 'tag_image_batch',
+      image_ids: ids,
+      allow_create_new: !!options?.allowCreateNew,
+      skip_tagged: !!options?.skipTagged,
+      request_id: requestId,
+    };
+    const graphqlURL = getGraphqlURL();
+    const resolvedId = await resolvePluginId(graphqlURL);
+    if (!resolvedId) {
+      throw new Error(
+        'LLM Image Tag plugin not found on server. Try reloading plugins and refreshing the page.'
+      );
+    }
+    const description = `llm_image_tag: batch (${ids.length} images)`;
+    const data = await graphqlRequest(graphqlURL, mutation, {
+      plugin_id: resolvedId,
+      args_map,
+      description,
+    });
+    const jobId = data?.runPluginTask || null;
+    console.error('[LLMImageTag] Batch tagging queued as job:', jobId);
+    return { jobId, pluginId: resolvedId, requestId };
+  }
+
+  function openBatchModal(targetIds) {
+    const PluginApi = window.PluginApi;
+    if (!PluginApi?.React || !PluginApi?.ReactDOM) {
+      alert('LLM Image Tag: PluginApi is not available in this UI context.');
+      return false;
+    }
+    if (!PluginApi?.libraries?.Bootstrap) {
+      alert('LLM Image Tag: Bootstrap components are not available.');
+      return false;
+    }
+    const React = PluginApi.React;
+    const ReactDOM = PluginApi.ReactDOM;
+    const { Modal, Button, Form, Spinner } = PluginApi.libraries.Bootstrap;
+    if (!Modal || !Button || !Form || !Spinner) {
+      alert('LLM Image Tag: Required UI components are missing.');
+      return false;
+    }
+
+    const container = document.createElement('div');
+    container.className = 'llm-image-tag-batch-modal-container';
+    document.body.appendChild(container);
+
+    const styleId = 'llm-image-tag-batch-modal-styles';
+    if (!document.getElementById(styleId)) {
+      const styleEl = document.createElement('style');
+      styleEl.id = styleId;
+      styleEl.textContent =
+        '.llm-image-tag-batch-modal-wrapper { pointer-events: none !important; }' +
+        '.llm-image-tag-batch-modal-dialog { pointer-events: auto; max-width: 640px; }';
+      document.head.appendChild(styleEl);
+    }
+
+    function BatchModal() {
+      const { useEffect, useMemo, useRef, useState } = React;
+      const graphqlURL = useMemo(() => getGraphqlURL(), []);
+      const [phase, setPhase] = useState('confirm');
+      const [allowCreateNew, setAllowCreateNew] = useState(false);
+      const [skipTagged, setSkipTagged] = useState(false);
+      const [starting, setStarting] = useState(false);
+      const [jobInfo, setJobInfo] = useState(null);
+      const [status, setStatus] = useState(null);
+      const [jobState, setJobState] = useState(null);
+      const [cancelled, setCancelled] = useState(false);
+      const [error, setError] = useState('');
+      const cancelledRef = useRef(false);
+
+      useEffect(() => {
+        let stopped = false;
+        (async () => {
+          try {
+            const [allowVal, skipVal] = await Promise.all([
+              fetchPluginSettingValue(graphqlURL, PLUGIN_IDS, 'batchAllowCreateNewTags'),
+              fetchPluginSettingValue(graphqlURL, PLUGIN_IDS, 'batchSkipAlreadyTagged'),
+            ]);
+            if (!stopped) {
+              setAllowCreateNew(isTruthySetting(allowVal));
+              setSkipTagged(isTruthySetting(skipVal));
+            }
+          } catch (e) {
+            console.error('[LLMImageTag] Failed to load batch settings:', e);
+          }
+        })();
+        return () => {
+          stopped = true;
+        };
+      }, [graphqlURL]);
+
+      useEffect(() => {
+        if (phase !== 'running' || !jobInfo?.requestId) return;
+        let stopped = false;
+        let timer = null;
+        const poll = async () => {
+          if (stopped || cancelledRef.current) return;
+          try {
+            const assetUrl = getPluginAssetURL(
+              jobInfo.pluginId,
+              `results/batch_${jobInfo.requestId}.json`
+            );
+            const res = await fetch(assetUrl, {
+              credentials: 'include',
+              cache: 'no-store',
+            });
+            let data = null;
+            if (res.ok) {
+              try {
+                data = await res.json();
+              } catch (e) {
+                data = null;
+              }
+              if (data && !stopped) setStatus(data);
+            }
+            if (data?.finished) {
+              if (!stopped) setPhase('done');
+              return;
+            }
+            if (jobInfo.jobId) {
+              try {
+                const jobData = await graphqlRequest(
+                  graphqlURL,
+                  `query FindJob($input: FindJobInput!) { findJob(input: $input) { status error progress } }`,
+                  { input: { id: jobInfo.jobId } }
+                );
+                const job = jobData?.findJob || null;
+                if (job && !stopped) setJobState(job);
+                if (job?.status === 'CANCELLED') {
+                  if (!stopped) {
+                    setCancelled(true);
+                    setPhase('done');
+                  }
+                  return;
+                }
+                if (job?.status === 'FAILED') {
+                  if (!stopped) {
+                    setError(job?.error || 'LLM batch task failed.');
+                    setPhase('done');
+                  }
+                  return;
+                }
+                if (job?.status === 'FINISHED') {
+                  try {
+                    const finalRes = await fetch(assetUrl, {
+                      credentials: 'include',
+                      cache: 'no-store',
+                    });
+                    if (finalRes.ok) {
+                      const finalData = await finalRes.json();
+                      if (!stopped) setStatus(finalData);
+                    }
+                  } catch (e) {
+                    // ignore final status fetch errors
+                  }
+                  if (!stopped) setPhase('done');
+                  return;
+                }
+              } catch (jobErr) {
+                console.error('[LLMImageTag] Failed to poll batch job:', jobErr);
+              }
+            }
+          } catch (e) {
+            console.error('[LLMImageTag] Failed to poll batch status:', e);
+          }
+          if (!stopped) timer = setTimeout(poll, 1000);
+        };
+        poll();
+        return () => {
+          stopped = true;
+          if (timer) clearTimeout(timer);
+        };
+      }, [phase, jobInfo, graphqlURL]);
+
+      async function startBatch() {
+        if (starting) return;
+        setStarting(true);
+        setError('');
+        try {
+          const job = await startBatchTask(targetIds, {
+            allowCreateNew,
+            skipTagged,
+          });
+          setJobInfo(job);
+          setPhase('running');
+        } catch (e) {
+          console.error('[LLMImageTag] Failed to start batch task:', e);
+          setError(e?.message || String(e));
+        } finally {
+          setStarting(false);
+        }
+      }
+
+      async function cancelBatch() {
+        if (!jobInfo?.jobId) {
+          setCancelled(true);
+          setPhase('done');
+          return;
+        }
+        try {
+          await graphqlRequest(
+            graphqlURL,
+            `mutation StopJob($job_id: ID!) { stopJob(job_id: $job_id) }`,
+            { job_id: jobInfo.jobId }
+          );
+          cancelledRef.current = true;
+          setCancelled(true);
+          setPhase('done');
+        } catch (e) {
+          setError(e?.message || String(e));
+        }
+      }
+
+      function closeModal() {
+        if (phase === 'running') return;
+        try {
+          ReactDOM.unmountComponentAtNode(container);
+        } catch (e) {
+          // ignore unmount errors
+        }
+        container.remove();
+      }
+
+      const total = status?.total ?? targetIds.length;
+      const done = status?.done ?? 0;
+      const current = status?.current;
+      const percent =
+        jobState?.progress != null && phase === 'running' && !status
+          ? Math.max(0, Math.min(1, Number(jobState.progress))) * 100
+          : total > 0
+            ? Math.min(100, (done / total) * 100)
+            : status?.finished
+              ? 100
+              : 0;
+      const progressLabel = status?.finished
+        ? 'Finished'
+        : current != null
+          ? `Processing image ${current}...`
+          : phase === 'running'
+            ? 'Starting batch job...'
+            : '';
+
+      let body = null;
+      if (phase === 'confirm') {
+        body = React.createElement(
+          React.Fragment,
+          null,
+          React.createElement(
+            'p',
+            null,
+            `This will automatically tag ${targetIds.length} images with LLM-suggested tags.`
+          ),
+          React.createElement(
+            'p',
+            { className: 'text-muted' },
+            'Tags are applied directly to the database without per-item review. The batch runs as a background job; you can cancel it from this dialog or close the browser tab.'
+          ),
+          React.createElement(Form.Check, {
+            type: 'checkbox',
+            id: 'llm-image-tag-batch-allow-create',
+            label:
+              'Allow creating new tags (when off, only existing tags and aliases are applied)',
+            checked: allowCreateNew,
+            onChange: (e) => setAllowCreateNew(!!e.target.checked),
+          }),
+          React.createElement(Form.Check, {
+            type: 'checkbox',
+            id: 'llm-image-tag-batch-skip-tagged',
+            label:
+              'Skip already-tagged images (only process images with no tags)',
+            checked: skipTagged,
+            onChange: (e) => setSkipTagged(!!e.target.checked),
+          }),
+          error
+            ? React.createElement(
+                'div',
+                { className: 'alert alert-danger mt-3', role: 'alert' },
+                error
+              )
+            : null
+        );
+      } else if (phase === 'running') {
+        body = React.createElement(
+          React.Fragment,
+          null,
+          React.createElement(
+            'div',
+            { className: 'd-flex align-items-center mb-3' },
+            React.createElement(Spinner, {
+              animation: 'border',
+              role: 'status',
+              className: 'mr-3',
+            }),
+            React.createElement('span', null, progressLabel || 'Running batch job...')
+          ),
+          React.createElement(
+            'div',
+            { className: 'progress mb-2' },
+            React.createElement('div', {
+              className: 'progress-bar',
+              role: 'progressbar',
+              style: { width: `${percent}%` },
+              'aria-valuenow': Math.round(percent),
+              'aria-valuemin': 0,
+              'aria-valuemax': 100,
+            })
+          ),
+          React.createElement(
+            'div',
+            { className: 'small text-muted' },
+            `${status?.done ?? 0} / ${status?.total ?? targetIds.length} done`
+          ),
+          React.createElement(
+            'div',
+            { className: 'mt-2 small' },
+            `Applied: ${status?.applied ?? 0} · Skipped: ${status?.skipped ?? 0} · Failed: ${status?.failed ?? 0}`
+          ),
+          error
+            ? React.createElement(
+                'div',
+                { className: 'alert alert-danger mt-3', role: 'alert' },
+                error
+              )
+            : null
+        );
+      } else {
+        const finalStatus = status || {};
+        const createdTags = Array.isArray(finalStatus.created_tags)
+          ? finalStatus.created_tags
+          : [];
+        const errors = Array.isArray(finalStatus.errors)
+          ? finalStatus.errors
+          : [];
+        body = React.createElement(
+          React.Fragment,
+          null,
+          cancelled
+            ? React.createElement(
+                'div',
+                { className: 'alert alert-warning', role: 'status' },
+                'Batch tagging was cancelled. Partial results may have been applied.'
+              )
+            : null,
+          error
+            ? React.createElement(
+                'div',
+                { className: 'alert alert-danger', role: 'alert' },
+                error
+              )
+            : null,
+          React.createElement(
+            'div',
+            { className: 'mb-2' },
+            `Total: ${finalStatus.total ?? targetIds.length} · Done: ${finalStatus.done ?? 0}`
+          ),
+          React.createElement(
+            'div',
+            { className: 'mb-2' },
+            `Applied: ${finalStatus.applied ?? 0} · Skipped: ${finalStatus.skipped ?? 0} · Failed: ${finalStatus.failed ?? 0}`
+          ),
+          createdTags.length
+            ? React.createElement(
+                'div',
+                { className: 'mb-2' },
+                React.createElement('strong', null, 'Created tags: '),
+                createdTags.join(', ')
+              )
+            : null,
+          errors.length
+            ? React.createElement(
+                'div',
+                { className: 'mb-2' },
+                React.createElement('strong', null, 'Errors:'),
+                React.createElement(
+                  'ul',
+                  { className: 'mb-0 small' },
+                  errors.map((item, idx) =>
+                    React.createElement(
+                      'li',
+                      { key: `${item.id}-${idx}` },
+                      `#${item.id}: ${item.error}`
+                    )
+                  )
+                )
+              )
+            : null,
+          finalStatus.error
+            ? React.createElement(
+                'div',
+                { className: 'alert alert-danger mt-2', role: 'alert' },
+                String(finalStatus.error)
+              )
+            : null
+        );
+      }
+
+      const footer =
+        phase === 'confirm'
+          ? React.createElement(
+              React.Fragment,
+              null,
+              React.createElement(
+                Button,
+                { variant: 'secondary', onClick: closeModal, disabled: starting },
+                'Cancel'
+              ),
+              React.createElement(
+                Button,
+                { variant: 'primary', onClick: startBatch, disabled: starting },
+                starting ? 'Starting...' : 'Start Tagging'
+              )
+            )
+          : phase === 'running'
+            ? React.createElement(
+                Button,
+                { variant: 'danger', onClick: cancelBatch },
+                'Cancel Job'
+              )
+            : React.createElement(
+                Button,
+                { variant: 'primary', onClick: closeModal },
+                'Close'
+              );
+
+      return React.createElement(
+        Modal,
+        {
+          show: true,
+          onHide: closeModal,
+          backdrop: phase === 'running' ? 'static' : true,
+          keyboard: phase !== 'running',
+          className: 'llm-image-tag-batch-modal-wrapper',
+          dialogClassName: 'llm-image-tag-batch-modal-dialog',
+        },
+        React.createElement(
+          Modal.Header,
+          { closeButton: phase !== 'running' },
+          React.createElement(Modal.Title, null, 'Auto-tag images (LLM)')
+        ),
+        React.createElement(Modal.Body, null, body),
+        React.createElement(Modal.Footer, null, footer)
+      );
+    }
+
+    try {
+      ReactDOM.render(React.createElement(BatchModal), container);
+    } catch (e) {
+      console.error('[LLMImageTag] Failed to render batch modal:', e);
+      try {
+        ReactDOM.unmountComponentAtNode(container);
+      } catch (err) {
+        // ignore unmount errors
+      }
+      container.remove();
+      alert(
+        `LLM Image Tag: failed to render batch dialog. ${e?.message || String(e)}`
+      );
+      return false;
+    }
+    return true;
+  }
+
+  function createBatchMenuItem(menuEl) {
+    if (!menuEl) return;
+    const existing = document.getElementById(BATCH_MENU_ITEM_ID);
+    if (existing) {
+      if (menuEl.contains(existing)) return;
+      existing.remove();
+    }
+    const item = document.createElement('button');
+    item.id = BATCH_MENU_ITEM_ID;
+    item.type = 'button';
+    item.className = 'dropdown-item bg-secondary text-white';
+    item.textContent = 'Auto-tag images (LLM)…';
+    item.addEventListener('click', function (ev) {
+      ev.preventDefault();
+      try {
+        const ids = collectImageTargetIds();
+        if (!ids.length) {
+          alert('LLM Image Tag: no images found on this page to tag.');
+        } else {
+          openBatchModal(ids);
+        }
+      } catch (e) {
+        console.error('[LLMImageTag] Failed to collect batch images:', e);
+        alert('LLM Image Tag: failed to collect images for batch tagging.');
+      }
+      closeDropdown(menuEl);
+    });
+    item.style.cursor = 'pointer';
+
+    const items = Array.from(menuEl.querySelectorAll('.dropdown-item'));
+    const defaultThumbItem = items.find((el) => {
+      const text = (el.textContent || '').trim().toLowerCase();
+      return text.includes('generate default thumbnail');
+    });
+    if (defaultThumbItem?.parentElement === menuEl) {
+      defaultThumbItem.insertAdjacentElement('afterend', item);
+    } else {
+      const deleteItem = items.find((el) => {
+        const text = (el.textContent || '').trim().toLowerCase();
+        return text.includes('delete');
+      });
+      if (deleteItem?.parentElement === menuEl) {
+        menuEl.insertBefore(item, deleteItem);
+      } else {
+        menuEl.appendChild(item);
+      }
+    }
+  }
+
+  function findListOperationsMenu() {
+    return document.querySelector('.image-list-operations-dropdown');
+  }
+
+  function mountBatchIfPossible() {
+    try {
+      if (!isImageListPage()) return false;
+      const menuEl = findListOperationsMenu();
+      if (!menuEl) return false;
+      createBatchMenuItem(menuEl);
+      return true;
+    } catch (e) {
+      console.error('[LLMImageTag] Failed to mount batch menu item:', e);
+      return false;
+    }
+  }
+
   function openTagModal(imageId) {
     const PluginApi = window.PluginApi;
     if (!PluginApi?.React || !PluginApi?.ReactDOM) {
@@ -465,12 +1154,20 @@
           setLoading(true);
           setError('');
           try {
+            const autoDeselectNew = isTruthySetting(
+              await fetchPluginSettingValue(
+                graphqlURL,
+                PLUGIN_IDS,
+                'autoDeselectNew'
+              )
+            );
             const job = await runTag(imageId);
             if (job?.jobId) jobIdRef.current = job.jobId;
             if (!job?.pluginId || !job?.requestId) {
               throw new Error('Failed to queue LLM tagging task.');
             }
             if (job.jobId) {
+              let jobDone = false;
               const streamPoll = pollStreamResults(
                 job.pluginId,
                 imageId,
@@ -481,13 +1178,20 @@
                     setReasoning(r);
                     setOutput(o);
                   }
-                }
+                },
+                () => jobDone
               );
-              await waitForJobComplete(
-                graphqlURL,
-                job.jobId,
-                () => cancelled
-              );
+              try {
+                await waitForJobComplete(
+                  graphqlURL,
+                  job.jobId,
+                  () => cancelled
+                );
+              } finally {
+                // Stop stream polling once the job is in a terminal state;
+                // the plugin deletes the stream file when the task finishes.
+                jobDone = true;
+              }
             } else {
               pollStreamResults(
                 job.pluginId,
@@ -546,7 +1250,11 @@
             }
             if (cancelled) return;
             setSuggestions(enriched);
-            setSelected(enriched.map((t) => t.uid));
+            setSelected(
+              autoDeselectNew
+                ? enriched.filter((t) => t.existingId).map((t) => t.uid)
+                : enriched.map((t) => t.uid)
+            );
             console.error('[LLMImageTag] Suggestions loaded:', enriched);
           } catch (e) {
             if (cancelled) return;
@@ -768,6 +1476,21 @@
                           setSelected(suggestions.map((t) => t.uid)),
                       },
                       'Select all'
+                    ),
+                    React.createElement(
+                      Button,
+                      {
+                        variant: 'secondary',
+                        size: 'sm',
+                        className: 'mr-2',
+                        onClick: () =>
+                          setSelected(
+                            suggestions
+                              .filter((t) => t.existingId)
+                              .map((t) => t.uid)
+                          ),
+                      },
+                      'Deselect new'
                     ),
                     React.createElement(
                       Button,
@@ -1017,23 +1740,40 @@
     console.error('[LLMImageTag] Task registered via registerTask');
   } else {
     mountIfPossible();
-    const observer = new MutationObserver((mutationsList) => {
-      for (const mutation of mutationsList) {
-        for (const addedNode of mutation.addedNodes) {
-          if (addedNode.nodeType !== Node.ELEMENT_NODE) continue;
-          if (
-            addedNode.id === OPERATIONS_TOGGLE_ID ||
+  }
+
+  mountBatchIfPossible();
+  const observer = new MutationObserver((mutationsList) => {
+    let anyElementAdded = false;
+    let batchItemChanged = false;
+    let needsDetail = false;
+    for (const mutation of mutationsList) {
+      for (const addedNode of mutation.addedNodes) {
+        if (addedNode.nodeType !== Node.ELEMENT_NODE) continue;
+        anyElementAdded = true;
+        if (
+          typeof window.registerTask !== 'function' &&
+          (addedNode.id === OPERATIONS_TOGGLE_ID ||
             addedNode.querySelector?.(`#${OPERATIONS_TOGGLE_ID}`) ||
-            addedNode.classList?.contains('dropdown-menu')
-          ) {
-            mountIfPossible();
-            return;
-          }
+            addedNode.classList?.contains('dropdown-menu'))
+        ) {
+          needsDetail = true;
         }
       }
-    });
-    observer.observe(document.body, { childList: true, subtree: true });
-  }
+      for (const removedNode of mutation.removedNodes) {
+        if (
+          removedNode.nodeType === Node.ELEMENT_NODE &&
+          (removedNode.id === BATCH_MENU_ITEM_ID ||
+            removedNode.querySelector?.(`#${BATCH_MENU_ITEM_ID}`))
+        ) {
+          batchItemChanged = true;
+        }
+      }
+    }
+    if (needsDetail) mountIfPossible();
+    if (anyElementAdded || batchItemChanged) mountBatchIfPossible();
+  });
+  observer.observe(document.body, { childList: true, subtree: true });
 
   console.error('[LLMImageTag] UI script initialized');
 })();
